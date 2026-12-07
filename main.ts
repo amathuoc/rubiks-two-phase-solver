@@ -9,7 +9,7 @@ import { join } from 'node:path';
 const INPUT = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 // Total node budget for the whole set (10 cubes); unused budget of one cube carries to the next.
-const SET_BUDGET = 260_000_000;
+const SET_BUDGET = 420_000_000;
 
 // ---------------------------------------------------------------- cubie model (Kociemba's numbering)
 const FACES = 'URFDLB';
@@ -136,6 +136,37 @@ function buildMoveTables() {
     for (const m of P2MOVES) spMove[t * 18 + m] = getSP(mul(h, MOVES[m]));
   }
 }
+
+// ---------------------------------------------------------------- single-coordinate distances
+// Exact distances of the twist / flip / slice projections (tiny BFSs). Each is an admissible
+// phase-1 lower bound, used to skip the expensive exact fsDistFull for instances that cannot
+// be used at the current level anyway.
+let twistD: Int8Array, flipD: Int8Array, sliceD: Int8Array;
+function bfs1(size: number, next: (s: number, m: number) => number): Int8Array {
+  const dist = new Int8Array(size).fill(-1);
+  dist[0] = 0;
+  let frontier = [0], d = 0;
+  while (frontier.length > 0) {
+    const nxt: number[] = [];
+    for (const st of frontier) for (let m = 0; m < 18; m++) { const j = next(st, m); if (dist[j] < 0) { dist[j] = d + 1; nxt.push(j); } }
+    frontier = nxt; d++;
+  }
+  return dist;
+}
+function buildSingle() {
+  twistD = bfs1(N_TWIST, (st, m) => twistMove[st * 18 + m]);
+  flipD = bfs1(N_FLIP, (st, m) => flipMove[st * 18 + m]);
+  sliceD = bfs1(N_SLICE, (st, m) => sliceMove[st * 18 + m]);
+}
+// Cheap admissible lower bound on the phase-1 distance of (flip, slice, twist).
+const cheapLB = (f: number, s: number, t: number) => {
+  const v = fsVal(fsIndex(f, s, t));
+  let lb = v === 3 ? 10 : v;
+  const a = twistD[t]; if (a > lb) lb = a;
+  const b = flipD[f]; if (b > lb) lb = b;
+  const c = sliceD[s]; if (c > lb) lb = c;
+  return lb;
+};
 
 // ---------------------------------------------------------------- exact phase-1 distance table
 // The 8 rotations keeping the UD axis (S_U4^a * S_F2^b) reduce (flip, slice) to classes; the table holds, per class
@@ -288,9 +319,9 @@ const MAXD = 32;
 // that brings B . cube into G1 and M a phase-2 sequence. Every (view, tail) pair is an instance; instances are searched
 // level by level, the level being |B| + |P|, so cheap instances go first.
 const P2CAP = 12;
-const BMAX = 4;
+const BMAX = 3;
 const MIN_D1 = 8;
-const INST_COST = 60;
+const INST_COST = 25;
 const TAILS: number[][][] = [[[]]];
 const TAILC: C[][] = [[solved()]];
 for (let b = 1; b <= BMAX; b++) {
@@ -325,7 +356,11 @@ function compose(a: C, b: C) {
 }
 // Searches every phase-1 sequence of exactly d1 moves of instance I; false when out of budget.
 function runInst(I: Inst, h: number, d1: number): boolean {
-  E.inst = I; E.hh[0] = h;
+  // HSTEP only indexes h <= FS_DEPTH + 1 ("far"); an exact distance above that must be
+  // clamped to "far", otherwise the lookup reads out of bounds and the phase-1
+  // heuristic degrades to garbage (Int32Array stores 0 for undefined), which burns the
+  // node budget in near-unpruned DFS at deep levels.
+  E.inst = I; E.hh[0] = h > FS_DEPTH + 1 ? FS_DEPTH + 1 : h;
   E.cmv.fill(-1);
   return p1(0, d1);
 }
@@ -435,8 +470,14 @@ function twoPhase(cube: C, nodeBudget: number) {
   const saved = budget; budget = Math.min(budget, nodes + nodeBudget);
   const views: C[] = [];
   for (let r = 0; r < 3; r++) { const S = ROT[r]; const c = mul(mul(S, cube), inv(S)); views.push(c, inv(c)); }
-  // phase-1 distance of each (view, tail) instance; -1 = not computed yet
-  const hs: Int8Array[][] = views.map(() => TAILS.map((L) => new Int8Array(L.length).fill(-1)));
+  // Per (view, tail) instance: phase-1 distance h (-1 = not computed yet) plus cached
+  // coordinates and phase-2 base indices of the instance cube (computed once, on first visit).
+  type IC = { h: Int8Array; done: Uint8Array; tw: Int32Array; fl: Int32Array; sl: Int32Array; ccp: Int32Array; cep: Int32Array };
+  const ic: IC[][] = views.map(() => TAILS.map((L) => ({
+    h: new Int8Array(L.length).fill(-1), done: new Uint8Array(L.length),
+    tw: new Int32Array(L.length), fl: new Int32Array(L.length), sl: new Int32Array(L.length),
+    ccp: new Int32Array(L.length * 8), cep: new Int32Array(L.length * 12),
+  })));
   const I: Inst = { rot: 0, inverse: false, tail: [] };
   outer: for (let lv = 0; lv < 30; lv++) {
     if (lv >= best) break;
@@ -445,14 +486,29 @@ function twoPhase(cube: C, nodeBudget: number) {
       if (d1 + b >= best) continue;
       if (b >= 2 && d1 < MIN_D1) continue;
       for (let v = 0; v < 6; v++) {
-        const arr = hs[v][b];
+        const C = ic[v][b];
         I.rot = v >> 1; I.inverse = (v & 1) === 1;
-        for (let i = 0; i < arr.length; i++) {
-          let h = arr[i];
+        for (let i = 0; i < C.h.length; i++) {
+          let h = C.h[i];
           if (h >= 0 && d1 < h) continue;
-          compose(TAILC[b][i], views[v]);
-          if (h < 0) { h = arr[i] = fsDistFull(E.fl[0], E.sl[0], E.tw[0]); nodes += INST_COST; if (d1 < h) continue; }
+          if (!C.done[i]) {
+            compose(TAILC[b][i], views[v]);
+            C.tw[i] = E.tw[0]; C.fl[i] = E.fl[0]; C.sl[i] = E.sl[0];
+            for (let j = 0; j < 8; j++) C.ccp[i * 8 + j] = E.ccp[j];
+            for (let j = 0; j < 12; j++) C.cep[i * 12 + j] = E.cep[j];
+            C.done[i] = 1;
+          }
+          if (h < 0) {
+            // Cheap admissible bound first: most instances cannot be used at this level yet.
+            if (cheapLB(C.fl[i], C.sl[i], C.tw[i]) > d1) continue;
+            h = C.h[i] = fsDistFull(C.fl[i], C.sl[i], C.tw[i]);
+            nodes += INST_COST;
+            if (d1 < h) continue;
+          }
           I.tail = TAILS[b][i];
+          E.tw[0] = C.tw[i]; E.fl[0] = C.fl[i]; E.sl[0] = C.sl[i];
+          for (let j = 0; j < 8; j++) E.ccp[j] = C.ccp[i * 8 + j];
+          for (let j = 0; j < 12; j++) E.cep[j] = C.cep[i * 12 + j];
           if (!runInst(I, h, d1)) break outer;
           if (nodes > budget) break outer;
         }
@@ -468,13 +524,18 @@ function solve(cube: C, nodeBudget: number): number[] {
   if (eq(cube, solved())) return [];
   twoPhase(cube, nodeBudget);
   if (bestMoves.length === 0 || !verify(cube, bestMoves)) {
-    best = 31; bestMoves = []; budget = Number.MAX_SAFE_INTEGER; twoPhase(cube, Number.MAX_SAFE_INTEGER);
+    // Safety net, bounded: an unbounded retry here could eat the whole 60 s wall
+    // (and zero the entire set) if a hidden cube yields no solution in the main
+    // budget. 100M extra nodes (~7 s) is ample — a first solution normally appears
+    // within a few thousand nodes; if it still fails, this cube scores 0 alone.
+    best = 31; bestMoves = []; budget = 100_000_000; twoPhase(cube, 100_000_000);
   }
   return bestMoves;
 }
 
 // ---------------------------------------------------------------- main
 buildMoveTables();
+buildSingle();
 buildSymTable();
 buildPrune();
 const ids = readdirSync(INPUT).filter((d) => /^i\d+$/.test(d)).sort();
